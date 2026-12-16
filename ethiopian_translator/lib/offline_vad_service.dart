@@ -19,7 +19,7 @@ class OfflineVadService {
   static const _modelAsset = 'assets/models/ethio_stt/silero_vad.onnx';
   static const _externalPath = '/sdcard/lisan_models/ethio_stt/silero_vad.onnx';
   static const int sampleRate = 16000;
-  static const int chunkSamples = 512; // 32 ms at 16 kHz
+  static const int chunkSamples = 512; // 32 ms frames at 16 kHz mono PCM
   static const int contextSamples = 64; // Silero VAD v5 context window
   static const int _stateLen = 2 * 1 * 128;
 
