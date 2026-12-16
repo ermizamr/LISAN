@@ -37,11 +37,25 @@ class OfflineNllbTokenizer {
     _mergeRanks = <String, int>{};
     for (var index = 0; index < merges.length; index++) {
       final item = merges[index];
+      String a;
+      String b;
       if (item is List && item.length >= 2) {
-        _mergeRanks!['${item[0]} ${item[1]}'] = index;
+        a = item[0].toString();
+        b = item[1].toString();
       } else {
-        _mergeRanks![item.toString()] = index;
+        final str = item.toString();
+        final sep = str.indexOf(' ');
+        if (sep <= 0) continue;
+        a = str.substring(0, sep);
+        b = str.substring(sep + 1);
       }
+      // Guard against stale/pruned tokenizer.json files with dangling merges
+      if (!_vocabulary!.containsKey(a) ||
+          !_vocabulary!.containsKey(b) ||
+          !_vocabulary!.containsKey('$a$b')) {
+        continue;
+      }
+      _mergeRanks!['$a $b'] = index;
     }
   }
 
@@ -75,8 +89,15 @@ class OfflineNllbTokenizer {
     for (final id in ids) {
       if (id < 0 || id >= _idToToken!.length) continue;
       final token = _idToToken![id];
-      if (token == '</s>' || token == '<pad>' || token == '<s>') continue;
+      if (token == '</s>' || token == '<pad>' || token == '<s>' || token == '<unk>') continue;
       if (token.startsWith('[') && token.endsWith(']')) continue;
+      if (token == 'amh_Ethi' ||
+          token == 'gaz_Latn' ||
+          token == 'tir_Ethi' ||
+          token == 'som_Latn' ||
+          token == 'eng_Latn') {
+        continue;
+      }
       text.write(token);
     }
     return text.toString().replaceAll('\u2581', ' ').trim();

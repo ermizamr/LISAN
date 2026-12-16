@@ -5,7 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:onnxruntime/onnxruntime.dart';
 import 'package:path_provider/path_provider.dart';
+import 'offline_ctc_beam_decoder.dart';
 import 'offline_ort_config.dart';
+import 'offline_vad_service.dart';
 
 class SttResult {
   final String text;
@@ -33,6 +35,7 @@ class OfflineSttService {
 
   OrtSession? _session;
   List<String>? _vocabulary;
+  final OfflineVadService _vad = OfflineVadService();
 
   Future<void> initialize() async {
     if (_session != null && _vocabulary != null) return;
@@ -166,12 +169,15 @@ class OfflineSttService {
     return samples.sublist(startSample, endSample);
   }
 
-  Future<String> transcribe(String wavPath) async {
-    final result = await transcribeDetailed(wavPath);
+  Future<String> transcribe(String wavPath, {String? sourceLang}) async {
+    final result = await transcribeDetailed(wavPath, sourceLang: sourceLang);
     return result.text;
   }
 
-  Future<SttResult> transcribeDetailed(String wavPath) async {
+  Future<SttResult> transcribeDetailed(
+    String wavPath, {
+    String? sourceLang,
+  }) async {
     final sw = Stopwatch()..start();
     try {
       await initialize();
@@ -187,11 +193,25 @@ class OfflineSttService {
         return const SttResult(text: '');
       }
 
-      // Energy-based VAD: Trim leading and trailing ambient silence
-      final trimmedSamples = trimSilence(rawSamples);
-      debugPrint(
-        '[Offline STT] VAD trimmed: ${rawSamples.length} -> ${trimmedSamples.length} samples (${(trimmedSamples.length / _sampleRate).toStringAsFixed(2)}s)',
-      );
+      // Prefer neural Silero VAD when available; gracefully fall back to energy VAD
+      final vadSamples = await _vad.extractSpeech(rawSamples);
+      final List<double> trimmedSamples;
+      if (vadSamples != null) {
+        if (vadSamples.isEmpty) {
+          sw.stop();
+          debugPrint('[Offline STT] Silero VAD found no speech in clip (${sw.elapsedMilliseconds}ms)');
+          return SttResult(text: '', durationMs: sw.elapsedMilliseconds);
+        }
+        trimmedSamples = vadSamples;
+        debugPrint(
+          '[Offline STT] Silero VAD trimmed: ${rawSamples.length} -> ${trimmedSamples.length} samples (${(trimmedSamples.length / _sampleRate).toStringAsFixed(2)}s)',
+        );
+      } else {
+        trimmedSamples = trimSilence(rawSamples);
+        debugPrint(
+          '[Offline STT] Energy VAD trimmed: ${rawSamples.length} -> ${trimmedSamples.length} samples (${(trimmedSamples.length / _sampleRate).toStringAsFixed(2)}s)',
+        );
+      }
 
       // Zero-mean unit-variance normalization on active speech
       var mean = 0.0;
@@ -230,17 +250,34 @@ class OfflineSttService {
         tensor.release();
       }
 
-      if (outputs.isEmpty) return const SttResult(text: '');
-      final logits = outputs.first?.value;
-      for (final output in outputs) {
-        output?.release();
-      }
-      if (logits is! List) return const SttResult(text: '');
-
+      if (outputs.isEmpty || outputs.first == null) return const SttResult(text: '');
       final detectedLangs = <String>[];
-      final decoded = _decodeGreedy(logits, detectedLangs);
+      final lexicon = await OfflineLexicon.load(sourceLang);
+      String decoded;
+      try {
+        final topKFrames = OfflineOrtConfig.fastCtcTopKLogProbs(
+          outputs.first!,
+          topK: 6,
+        );
+        decoded = OfflineCtcBeamDecoder.decodeTopKFrames(
+          topKFrames,
+          vocabulary: _vocabulary!,
+          blankId: _padTokenId,
+          lexicon: lexicon,
+          detectedLangsOut: detectedLangs,
+        );
+      } catch (_) {
+        final logits = outputs.first?.value;
+        decoded = logits is List ? _decodeGreedy(logits, detectedLangs) : '';
+      } finally {
+        for (final output in outputs) {
+          output?.release();
+        }
+      }
       sw.stop();
-      debugPrint('[Offline STT Decoded] "$decoded" (${sw.elapsedMilliseconds}ms, langs: $detectedLangs)');
+      debugPrint(
+        '[Offline STT Decoded] "$decoded" (${sw.elapsedMilliseconds}ms, langHint: $sourceLang, lex: ${lexicon?.length ?? 0}, langs: $detectedLangs)',
+      );
 
       String? langToken;
       if (detectedLangs.isNotEmpty) {
@@ -319,26 +356,26 @@ class OfflineSttService {
     return samples;
   }
 
-  String _decodeGreedy(dynamic rawLogits, [List<String>? detectedLangsOut]) {
+  static bool _isLanguageTag(String token) {
+    if (!token.startsWith('[') || !token.endsWith(']')) return false;
+    final upper = token.toUpperCase();
+    return upper != '[UNK]' && upper != '[PAD]' && upper != '[BLANK]';
+  }
+
+  String _decodeTokenIds(List<int> frameIds, [List<String>? detectedLangsOut]) {
     final vocabulary = _vocabulary!;
-    final sequence = rawLogits is List && rawLogits.isNotEmpty
-        ? rawLogits[0] as List
-        : const [];
     var previous = -1;
     final output = StringBuffer();
 
-    for (final frame in sequence) {
-      if (frame is! List || frame.isEmpty) continue;
-      var best = 0;
-      for (var index = 1; index < frame.length; index++) {
-        if ((frame[index] as num) > (frame[best] as num)) best = index;
-      }
+    for (final best in frameIds) {
       if (best != _padTokenId) {
-        if (best != previous && best < vocabulary.length) {
+        if (best != previous && best >= 0 && best < vocabulary.length) {
           final token = vocabulary[best];
           if (token.startsWith('[') && token.endsWith(']')) {
-            detectedLangsOut?.add(token);
-          } else if (token != '<s>' && token != '</s>') {
+            if (_isLanguageTag(token)) {
+              detectedLangsOut?.add(token);
+            }
+          } else if (token != '<s>' && token != '</s>' && token != '<unk>') {
             output.write(token == '|' ? ' ' : token);
           }
         }
@@ -346,6 +383,22 @@ class OfflineSttService {
       previous = best;
     }
     return output.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  String _decodeGreedy(dynamic rawLogits, [List<String>? detectedLangsOut]) {
+    final sequence = rawLogits is List && rawLogits.isNotEmpty
+        ? rawLogits[0] as List
+        : const [];
+    final frameIds = <int>[];
+    for (final frame in sequence) {
+      if (frame is! List || frame.isEmpty) continue;
+      var best = 0;
+      for (var index = 1; index < frame.length; index++) {
+        if ((frame[index] as num) > (frame[best] as num)) best = index;
+      }
+      frameIds.add(best);
+    }
+    return _decodeTokenIds(frameIds, detectedLangsOut);
   }
 
   static String _ascii(Uint8List bytes, int start, int length) =>
@@ -368,6 +421,7 @@ class OfflineSttService {
   void dispose() {
     _session?.release();
     _session = null;
+    _vad.dispose();
     OfflineOrtConfig.trimNativeMemory();
   }
 }

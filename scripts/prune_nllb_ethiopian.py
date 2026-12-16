@@ -167,8 +167,9 @@ def prune_tokenizer_json(
             continue
         
         merged_piece = part1 + part2
-        # Keep merge if both parts exist or merged piece exists in new_vocab
-        if (part1 in new_vocab and part2 in new_vocab) or (merged_piece in new_vocab):
+        # Keep merge ONLY if both parts AND the merged output exist in new_vocab.
+        # Otherwise BPE produces a merged token absent from vocab and silently maps to <unk>.
+        if part1 in new_vocab and part2 in new_vocab and merged_piece in new_vocab:
             new_merges.append(m)
 
     tok_data["model"]["merges"] = new_merges
@@ -226,10 +227,10 @@ def prune_encoder(kept_ids: list[int], out_file: Path):
     print(f"✓ Pruned encoder saved in {time.time()-t0:.1f}s ({out_file.stat().st_size / 1e6:.1f} MB) -> {out_file}")
 
 
-def prune_decoder(kept_ids: list[int], out_file: Path):
-    print("Pruning decoder ONNX model...")
+def prune_decoder(kept_ids: list[int], out_file: Path, src_filename: str = "decoder_model.onnx"):
+    print(f"Pruning {src_filename} ONNX model...")
     t0 = time.time()
-    dec_path = SRC_NLLB_DIR / "decoder_model.onnx"
+    dec_path = SRC_NLLB_DIR / src_filename
     model = onnx.load(str(dec_path), load_external_data=True)
 
     # 1. model.shared.weight
@@ -240,9 +241,10 @@ def prune_decoder(kept_ids: list[int], out_file: Path):
             break
 
     if shared_init is None:
-        raise ValueError("Could not find model.shared.weight in decoder_model.onnx")
+        raise ValueError(f"Could not find model.shared.weight in {src_filename}")
 
     w_shared = numpy_helper.to_array(shared_init)
+    orig_vocab_size = w_shared.shape[0]
     print(f"  • Original decoder shared embed shape: {w_shared.shape}")
     w_shared_pruned = w_shared[kept_ids, :]
     print(f"  • Pruned decoder shared embed shape: {w_shared_pruned.shape}")
@@ -251,22 +253,28 @@ def prune_decoder(kept_ids: list[int], out_file: Path):
     model.graph.initializer.remove(shared_init)
     model.graph.initializer.append(new_shared_init)
 
-    # 2. lm_head weight (onnx::MatMul_3416)
+    # 2. lm_head weight (match by known name or by shape (d_model, orig_vocab_size))
     lm_head_init = None
     for init in model.graph.initializer:
         if init.name == "onnx::MatMul_3416":
             lm_head_init = init
             break
+    if lm_head_init is None:
+        for init in model.graph.initializer:
+            if len(init.dims) == 2 and init.dims[1] == orig_vocab_size:
+                lm_head_init = init
+                break
 
     if lm_head_init is None:
-        raise ValueError("Could not find onnx::MatMul_3416 in decoder_model.onnx")
+        raise ValueError(f"Could not find lm_head weight in {src_filename}")
 
+    lm_name = lm_head_init.name
     w_lm = numpy_helper.to_array(lm_head_init)
-    print(f"  • Original decoder lm_head shape: {w_lm.shape}")
+    print(f"  • Original decoder lm_head ({lm_name}) shape: {w_lm.shape}")
     w_lm_pruned = w_lm[:, kept_ids]
     print(f"  • Pruned decoder lm_head shape: {w_lm_pruned.shape}")
 
-    new_lm_init = numpy_helper.from_array(w_lm_pruned, name="onnx::MatMul_3416")
+    new_lm_init = numpy_helper.from_array(w_lm_pruned, name=lm_name)
     model.graph.initializer.remove(lm_head_init)
     model.graph.initializer.append(new_lm_init)
 
@@ -338,6 +346,22 @@ def quantize_pruned_models():
     dec_m.ir_version = 9
     onnx.save(dec_m, str(dec_dst))
     print(f"✓ Decoder INT8 created in {time.time()-t0:.1f}s ({dec_dst.stat().st_size / 1e6:.1f} MB)")
+
+    # Quantize optional KV-cache decoder if pruned
+    past_src = OUT_PRUNED_DIR / "decoder_with_past_model.onnx"
+    if past_src.exists():
+        past_dst = OUT_INT8_DIR / "decoder_with_past_model_quantized.onnx"
+        print(f"Quantizing KV-cache decoder: {past_src.name} -> {past_dst.name}...")
+        t0 = time.time()
+        quant_mod.quantize_dynamic(
+            model_input=str(past_src),
+            model_output=str(past_dst),
+            weight_type=QuantType.QInt8,
+        )
+        past_m = onnx.load(str(past_dst))
+        past_m.ir_version = 9
+        onnx.save(past_m, str(past_dst))
+        print(f"✓ Decoder-with-past INT8 created in {time.time()-t0:.1f}s ({past_dst.stat().st_size / 1e6:.1f} MB)")
 
     # Copy tokenizer.json to int8 dir
     shutil.copy2(OUT_PRUNED_DIR / "tokenizer.json", OUT_INT8_DIR / "tokenizer.json")
@@ -428,6 +452,12 @@ def main():
     prune_tokenizer_json(tok, kept_ids, old_to_new, OUT_PRUNED_DIR / "tokenizer.json")
     prune_encoder(kept_ids, OUT_PRUNED_DIR / "encoder_model.onnx")
     prune_decoder(kept_ids, OUT_PRUNED_DIR / "decoder_model.onnx")
+    if (SRC_NLLB_DIR / "decoder_with_past_model.onnx").exists():
+        prune_decoder(
+            kept_ids,
+            OUT_PRUNED_DIR / "decoder_with_past_model.onnx",
+            src_filename="decoder_with_past_model.onnx",
+        )
     quantize_pruned_models()
     verify_pruned_translation()
 

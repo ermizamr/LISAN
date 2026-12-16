@@ -1,4 +1,5 @@
 import 'dart:ffi' as ffi;
+import 'dart:math' as math;
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:onnxruntime/onnxruntime.dart';
@@ -99,7 +100,8 @@ class OfflineOrtConfig {
     OrtValue logitsTensor,
     int stepIndex, {
     List<int>? generatedIds,
-    double repetitionPenalty = 1.3,
+    double repetitionPenalty = 1.15,
+    Set<int> excludePenaltyIds = const {0, 1, 2},
   }) {
     final shape = getTensorShape(logitsTensor);
     // logits shape is [batch_size, seq_len, vocab_size]
@@ -121,14 +123,17 @@ class OfflineOrtConfig {
       final offset = stepIndex * vocabSize;
       final stepLogits = (dataPtr + offset).asTypedList(vocabSize);
 
-      final prevTokens =
-          generatedIds != null ? generatedIds.toSet() : const <int>{};
+      final prevTokens = generatedIds != null
+          ? generatedIds
+              .where((id) => !excludePenaltyIds.contains(id))
+              .toSet()
+          : const <int>{};
 
       var best = 0;
       var bestVal = -double.maxFinite;
       for (var i = 0; i < vocabSize; i++) {
         var v = stepLogits[i];
-        if (prevTokens.contains(i)) {
+        if (repetitionPenalty != 1.0 && prevTokens.contains(i)) {
           v = v > 0 ? v / repetitionPenalty : v * repetitionPenalty;
         }
         if (v > bestVal) {
@@ -137,6 +142,206 @@ class OfflineOrtConfig {
         }
       }
       return best;
+    } finally {
+      calloc.free(dataPtrPtr);
+    }
+  }
+
+  /// Zero-copy top-K log-probability extraction at `(batchIndex, stepIndex)` on native C++
+  /// `[batch_size, seq_len, vocab_size]` logits tensor for NMT beam search.
+  static List<({int id, double logProb})> fastTopKLogProbs(
+    OrtValue logitsTensor,
+    int batchIndex,
+    int stepIndex, {
+    int topK = 4,
+    List<int>? generatedIds,
+    double repetitionPenalty = 1.15,
+    Set<int> excludePenaltyIds = const {0, 1, 2},
+  }) {
+    final shape = getTensorShape(logitsTensor);
+    if (shape.length != 3) return const [];
+    final seqLen = shape[1];
+    final vocabSize = shape[2];
+    if (vocabSize <= 0) return const [];
+    final k = topK < vocabSize ? topK : vocabSize;
+
+    final dataPtrPtr = calloc<ffi.Pointer<ffi.Float>>();
+    try {
+      final statusPtr = OrtEnv.instance.ortApiPtr.ref.GetTensorMutableData
+          .asFunction<
+              bg.OrtStatusPtr Function(
+                  ffi.Pointer<ffi.OrtValue>,
+                  ffi.Pointer<ffi.Pointer<ffi.Void>>)>()(
+        logitsTensor.ptr,
+        dataPtrPtr.cast(),
+      );
+      OrtStatus.checkOrtStatus(statusPtr);
+      final dataPtr = dataPtrPtr.value;
+
+      final offset = (batchIndex * seqLen + stepIndex) * vocabSize;
+      final stepLogits = (dataPtr + offset).asTypedList(vocabSize);
+
+      final prevTokens = generatedIds != null
+          ? generatedIds
+              .where((id) => !excludePenaltyIds.contains(id))
+              .toSet()
+          : const <int>{};
+
+      // Pass 1: find max penalized logit for numerically stable log-softmax
+      var maxVal = -double.infinity;
+      for (var i = 0; i < vocabSize; i++) {
+        var v = stepLogits[i];
+        if (repetitionPenalty != 1.0 && prevTokens.contains(i)) {
+          v = v > 0 ? v / repetitionPenalty : v * repetitionPenalty;
+        }
+        if (v > maxVal) maxVal = v;
+      }
+
+      // Pass 2: compute logZ and track top-K
+      var sumExp = 0.0;
+      final topIds = List<int>.filled(k, -1);
+      final topLogits = List<double>.filled(k, -double.infinity);
+
+      for (var i = 0; i < vocabSize; i++) {
+        var v = stepLogits[i];
+        if (repetitionPenalty != 1.0 && prevTokens.contains(i)) {
+          v = v > 0 ? v / repetitionPenalty : v * repetitionPenalty;
+        }
+        sumExp += math.exp(v - maxVal);
+        if (v <= topLogits[k - 1]) continue;
+        var pos = k - 1;
+        while (pos > 0 && v > topLogits[pos - 1]) {
+          topLogits[pos] = topLogits[pos - 1];
+          topIds[pos] = topIds[pos - 1];
+          pos--;
+        }
+        topLogits[pos] = v;
+        topIds[pos] = i;
+      }
+
+      final logZ = maxVal + math.log(sumExp);
+      final result = <({int id, double logProb})>[];
+      for (var i = 0; i < k; i++) {
+        if (topIds[i] >= 0) {
+          result.add((id: topIds[i], logProb: topLogits[i] - logZ));
+        }
+      }
+      return result;
+    } finally {
+      calloc.free(dataPtrPtr);
+    }
+  }
+
+  /// Zero-copy CTC frame-wise argmax directly on native C++ [1, T, V] float32 logits.
+  /// Avoids allocating nested Dart List<List<List<double>>> objects on every utterance.
+  static List<int> fastCtcArgmaxIds(OrtValue logitsTensor) {
+    final shape = getTensorShape(logitsTensor);
+    if (shape.length < 2) return const <int>[];
+    final frames = shape.length == 3 ? shape[1] : shape[0];
+    final vocabSize = shape.last;
+    if (frames <= 0 || vocabSize <= 0) return const <int>[];
+
+    final dataPtrPtr = calloc<ffi.Pointer<ffi.Float>>();
+    try {
+      final statusPtr = OrtEnv.instance.ortApiPtr.ref.GetTensorMutableData
+          .asFunction<
+              bg.OrtStatusPtr Function(
+                  ffi.Pointer<ffi.OrtValue>,
+                  ffi.Pointer<ffi.Pointer<ffi.Void>>)>()(
+        logitsTensor.ptr,
+        dataPtrPtr.cast(),
+      );
+      OrtStatus.checkOrtStatus(statusPtr);
+      final dataPtr = dataPtrPtr.value;
+      final flat = dataPtr.asTypedList(frames * vocabSize);
+
+      final ids = List<int>.filled(frames, 0);
+      for (var t = 0; t < frames; t++) {
+        final base = t * vocabSize;
+        var best = 0;
+        var bestVal = flat[base];
+        for (var v = 1; v < vocabSize; v++) {
+          final val = flat[base + v];
+          if (val > bestVal) {
+            bestVal = val;
+            best = v;
+          }
+        }
+        ids[t] = best;
+      }
+      return ids;
+    } finally {
+      calloc.free(dataPtrPtr);
+    }
+  }
+
+  /// Zero-copy CTC top-K log-probability extraction directly on native C++ [1, T, V] logits.
+  /// Returns a list of frames, where each frame contains up to [topK] (tokenId, logProb) pairs
+  /// sorted descending by log-probability.
+  static List<List<({int id, double logProb})>> fastCtcTopKLogProbs(
+    OrtValue logitsTensor, {
+    int topK = 6,
+  }) {
+    final shape = getTensorShape(logitsTensor);
+    if (shape.length < 2) return const [];
+    final frames = shape.length == 3 ? shape[1] : shape[0];
+    final vocabSize = shape.last;
+    if (frames <= 0 || vocabSize <= 0) return const [];
+    final k = topK < vocabSize ? topK : vocabSize;
+
+    final dataPtrPtr = calloc<ffi.Pointer<ffi.Float>>();
+    try {
+      final statusPtr = OrtEnv.instance.ortApiPtr.ref.GetTensorMutableData
+          .asFunction<
+              bg.OrtStatusPtr Function(
+                  ffi.Pointer<ffi.OrtValue>,
+                  ffi.Pointer<ffi.Pointer<ffi.Void>>)>()(
+        logitsTensor.ptr,
+        dataPtrPtr.cast(),
+      );
+      OrtStatus.checkOrtStatus(statusPtr);
+      final dataPtr = dataPtrPtr.value;
+      final flat = dataPtr.asTypedList(frames * vocabSize);
+
+      final result = <List<({int id, double logProb})>>[];
+      for (var t = 0; t < frames; t++) {
+        final base = t * vocabSize;
+        var maxVal = flat[base];
+        for (var v = 1; v < vocabSize; v++) {
+          final val = flat[base + v];
+          if (val > maxVal) maxVal = val;
+        }
+        var sumExp = 0.0;
+        for (var v = 0; v < vocabSize; v++) {
+          sumExp += math.exp(flat[base + v] - maxVal);
+        }
+        final logZ = maxVal + math.log(sumExp);
+
+        // Maintain small sorted top-K list for this frame
+        final topIds = List<int>.filled(k, -1);
+        final topVals = List<double>.filled(k, -double.infinity);
+        for (var v = 0; v < vocabSize; v++) {
+          final lp = flat[base + v] - logZ;
+          if (lp <= topVals[k - 1]) continue;
+          var pos = k - 1;
+          while (pos > 0 && lp > topVals[pos - 1]) {
+            topVals[pos] = topVals[pos - 1];
+            topIds[pos] = topIds[pos - 1];
+            pos--;
+          }
+          topVals[pos] = lp;
+          topIds[pos] = v;
+        }
+
+        final frameEntries = <({int id, double logProb})>[];
+        for (var i = 0; i < k; i++) {
+          if (topIds[i] >= 0) {
+            frameEntries.add((id: topIds[i], logProb: topVals[i]));
+          }
+        }
+        result.add(frameEntries);
+      }
+      return result;
     } finally {
       calloc.free(dataPtrPtr);
     }

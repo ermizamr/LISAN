@@ -87,7 +87,6 @@ class OfflineTranslationMemory {
     s = s.replaceAll(RegExp(r'ምጥቻቃ\s+አለው'), 'መጥቼ አውቃለሁ');
     s = s.replaceAll(RegExp(r'መታ\s+ምታ\s*ቀይመስለኝሞ'), 'መጥተህ የምታውቅ አይመስለኝም');
     s = s.replaceAll(RegExp(r'መተታቃለ'), 'መጥተህ ታውቃለህ');
-    s = s.replaceAll(RegExp(r'ገጣሚ'), 'አጋጣሚ');
     s = s.replaceAll(RegExp(r'[ሀሃ]{2,}'), ''); // laughter removal
 
     const spokenMap = {
@@ -572,7 +571,7 @@ class OfflineTranslationMemory {
     return 1.0 - (dist / maxLen);
   }
 
-  /// Clean and post-process NLLB translation outputs to eliminate literal hallucinations.
+  /// Clean NLLB translation outputs without altering real sentence meaning.
   static String postprocess(
     String translated, {
     required String sourceLang,
@@ -581,47 +580,16 @@ class OfflineTranslationMemory {
     var res = translated.trim();
     if (res.isEmpty) return res;
 
-    // Remove repeating adjacent words across all scripts
+    // Remove repeating adjacent words across Latin and Ge'ez scripts
     res = res.replaceAllMapped(RegExp(r'\b([A-Za-z]+)(?:[\s,]+\1\b)+', caseSensitive: false), (m) => m[1]!);
     res = res.replaceAllMapped(RegExp(r'\b([\u1200-\u137F]+)(?:[\s፣,]+\1\b)+'), (m) => m[1]!);
 
-    if (targetLang == 'eng') {
-      res = res.replaceAll(RegExp(r"^(?:what is peace like|what's peace like)\??$", caseSensitive: false), 'Hello, how are you?');
-      res = res.replaceAll(RegExp(r"^(?:what is peace|what's peace)\??$", caseSensitive: false), 'Hello, how are you?');
-      res = res.replaceAll(RegExp(r"\bwhen did you find peace\??$", caseSensitive: false), 'Hello, how are you?');
-      res = res.replaceAll(RegExp(r"^(?:is it peace|is peace)\??$", caseSensitive: false), 'Is everything good?');
-      res = res.replaceAll(RegExp(r"^(?:are you peace|are you peaceful)\??$", caseSensitive: false), 'Are you doing well?');
-      res = res.replaceAll(RegExp(r"^peace be (?:with|upon) you\.?$", caseSensitive: false), 'Hello!');
-      res = res.replaceAll(RegExp(r"^you(?:'re| are) (?:at |the )?peace\.?$", caseSensitive: false), 'How are you?');
-      res = res.replaceAll(RegExp(r"\bhow did you pass the night\b", caseSensitive: false), 'good morning');
-      res = res.replaceAll(RegExp(r"\bhow did you spend the day\b", caseSensitive: false), 'good afternoon');
-      res = res.replaceAll(RegExp(r"^i(?:'m| am) fine(?:,)? you are\??$", caseSensitive: false), "I'm fine, how are you?");
-      res = res.replaceAll(RegExp(r"^i(?:'m| am) fine(?:,)? and you are\??$", caseSensitive: false), "I'm fine, how are you?");
-      res = res.replaceAll(RegExp(r"^i was rej?jected.*", caseSensitive: false), "I am fine, and you?");
-      res = res.replaceAll(RegExp(r"^how did the (?:painting|picture|drawing|artwork) (?:end|finish|conclude)\??$", caseSensitive: false), 'Hello, how are you? Are you doing well?');
-      res = res.replaceAll(RegExp(r"\bthe (?:painting|picture|drawing) end\b", caseSensitive: false), 'how are you');
-    } else if (targetLang == 'orm') {
-      res = res.replaceAll(RegExp(r"\byeroo hafuuraa keessatti nagaa argadhaa\??$", caseSensitive: false), 'Akkam jirta?');
-      res = res.replaceAll(RegExp(r"^nagaa argadhaa\??$", caseSensitive: false), 'Akkam jirta?');
-      res = res.replaceAll(RegExp(r"^suurri akkamitti (?:dhumate|dhume)\??$", caseSensitive: false), 'Akkam jirta, nagaa qabdaa?');
-      res = res.replaceAll(RegExp(r"^salaam\??$", caseSensitive: false), 'Akkam');
-    } else if (targetLang == 'amh') {
+    // Safe, unambiguous Ethiopian city-name spacing fixes only
+    if (targetLang == 'amh') {
       res = res.replaceAll('ላ ሊቤዳ', 'ላሊበላ');
       res = res.replaceAll('አክሴል', 'አክሱም');
       res = res.replaceAll('ባሃርዳ', 'ባህር ዳር');
       res = res.replaceAll('አዲስአበባ', 'አዲስ አበባ');
-      res = res.replaceAll(RegExp(r"\bሰላማዊ መሆን የምትችለው እንዴት ነው\??"), 'እንዴት ነህ፣ ደህና ነህ?');
-      res = res.replaceAll(RegExp(r"^አንተም ሰላም ታገኛለህ[።.]?$"), 'እንዴት ነህ፣ ደህና ነህ?');
-      res = res.replaceAll(RegExp(r"^ስዕሉ እንዴት (?:አለቀ|ተጠናቀቀ)\??$", caseSensitive: false), 'ሰላም፣ እንዴት ነህ? ደህና ነህ?');
-    } else if (targetLang == 'tir') {
-      res = res.replaceAll(RegExp(r"^ሰላም ረኺብካ ዲኻ\??$"), 'ሰላም ከመይ ኣለኻ?');
-      res = res.replaceAll(RegExp(r"^ሰላም ትረክብ ኢኻ[።.]?$"), 'ሰላም ከመይ ኣለኻ?');
-      res = res.replaceAll(RegExp(r"^ስእሊ ብኸመይ (?:ተወዲኡ|ተዛዚሙ)\??$", caseSensitive: false), 'ሰላም ከመይ ኣለኻ፡ ድሓን ዲኻ?');
-    } else if (targetLang == 'som') {
-      res = res.replaceAll(RegExp(r"^goormaad nabad heshay\??$", caseSensitive: false), 'Sidee tahay?');
-      res = res.replaceAll(RegExp(r"^nabad gelyo miyaad heshay\??$", caseSensitive: false), 'Sidee tahay?');
-      res = res.replaceAll(RegExp(r"^sawirku sidee buu ku (?:dhammaaday|dhamaaday)\??$", caseSensitive: false), 'Sidee tahay, ma fiican tahay?');
-      res = res.replaceAll(RegExp(r"^salaam\??$", caseSensitive: false), 'Sidee tahay');
     }
     return res;
   }

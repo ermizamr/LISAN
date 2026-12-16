@@ -73,14 +73,18 @@ void main() {
       expect(OfflineTranslationMemory.levenshteinSimilarity('abc', 'xyz'), 0.0);
     });
 
-    test('Postprocessing anti-hallucination and formatting', () {
+    test('Postprocessing removes stutters without altering real meaning', () {
       expect(
-        OfflineTranslationMemory.postprocess('I was rejected, and you were?', sourceLang: 'amh', targetLang: 'eng'),
-        'I am fine, and you?',
+        OfflineTranslationMemory.postprocess('I was rejected at the clinic.', sourceLang: 'amh', targetLang: 'eng'),
+        'I was rejected at the clinic.',
       );
       expect(
-        OfflineTranslationMemory.postprocess("I'm fine you are?", sourceLang: 'amh', targetLang: 'eng'),
-        "I'm fine, how are you?",
+        OfflineTranslationMemory.postprocess('ሰላም ሰላም እንዴት ነህ', sourceLang: 'orm', targetLang: 'amh'),
+        'ሰላም እንዴት ነህ',
+      );
+      expect(
+        OfflineTranslationMemory.normalizeAmharic('ገጣሚ ነው'),
+        'ገጣሚ ነው',
       );
     });
   });

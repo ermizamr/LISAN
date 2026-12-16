@@ -222,6 +222,7 @@ class _ConversationPageState extends State<ConversationPage>
   bool _smartDetect = true;
   bool _haptics = true;
   bool _conversationMode = false;
+  bool _explicitLanguagePair = false;
   AppLanguage _firstLanguage = kLanguages[0];
   AppLanguage _secondLanguage = kLanguages[4];
   int _conversationTurn = 0;
@@ -1179,6 +1180,12 @@ class _ConversationPageState extends State<ConversationPage>
         _view = AppView.loading;
       });
       await _executeTranslation(source: source, target: target);
+    } else if (_explicitLanguagePair) {
+      // User explicitly chose Spoken -> Output languages in UI: skip guessing & target popup
+      setState(() {
+        _view = AppView.loading;
+      });
+      await _executeTranslation(source: _language, target: _targetLanguage);
     } else {
       // INSTANT ZERO-LATENCY POPUP:
       // Instantly transition dial out of speaking state and open "Translate into" sheet!
@@ -1308,7 +1315,10 @@ class _ConversationPageState extends State<ConversationPage>
       String? detectedLangToken;
       try {
         final sttRes = await _offlineStt
-            .transcribeDetailed(audioPath)
+            .transcribeDetailed(
+              audioPath,
+              sourceLang: source?.backendKey,
+            )
             .timeout(const Duration(seconds: 15));
         transcribedText = sttRes.text;
         detectedLangToken = sttRes.detectedLanguage;
@@ -2317,6 +2327,107 @@ class _ConversationPageState extends State<ConversationPage>
             ),
           ),
 
+          // Explicit Spoken -> Output Language Pair Selector Button (no guessing)
+          if (!_conversationMode && !isSpeaking) ...[
+            const SizedBox(height: 14),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                GestureDetector(
+                  key: const ValueKey('language_pair_button'),
+                  onTap: _showLanguagePairPicker,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: LisanTheme.well,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: _explicitLanguagePair
+                            ? LisanTheme.orange
+                            : const Color(0xFF1B1D19),
+                      ),
+                      boxShadow: const [
+                        BoxShadow(color: Color(0xFFF9F2E3), offset: Offset(0, 1)),
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: _language.tone,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _language.name,
+                          style: const TextStyle(
+                            color: Color(0xFFE5E8D9),
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 6),
+                          child: LisanIcon(
+                            LisanIconType.arrow,
+                            size: 11,
+                            color: Color(0xFFAFABA2),
+                          ),
+                        ),
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: _targetLanguage.tone,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _targetLanguage.name,
+                          style: const TextStyle(
+                            color: Color(0xFFE5E8D9),
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                GestureDetector(
+                  key: const ValueKey('swap_language_pair_button'),
+                  onTap: () {
+                    setState(() {
+                      final prev = _language;
+                      _language = _targetLanguage;
+                      _targetLanguage = prev;
+                      _explicitLanguagePair = true;
+                    });
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: LisanTheme.well,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0xFF1B1D19)),
+                    ),
+                    child: const Icon(
+                      Icons.swap_horiz,
+                      size: 15,
+                      color: Color(0xFFE5E8D9),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+
           // Conversation Active Pill
           if (_conversationMode) ...[
             const SizedBox(height: 14),
@@ -2416,6 +2527,195 @@ class _ConversationPageState extends State<ConversationPage>
         ],
       ),
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Explicit Spoken -> Output Language Pair Picker (No Auto-Detect Guesswork)
+  // -------------------------------------------------------------------------
+  Future<void> _showLanguagePairPicker() async {
+    AppLanguage pickedSource = _language;
+    AppLanguage pickedTarget = _targetLanguage;
+
+    final confirmed = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: const Color(0xB80E100D),
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            Widget buildChipRow({
+              required String label,
+              required AppLanguage current,
+              required ValueChanged<AppLanguage> onSelect,
+            }) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    label,
+                    style: const TextStyle(
+                      color: LisanTheme.muted,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.0,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: kLanguages.map((lang) {
+                      final selected = lang.code == current.code;
+                      return GestureDetector(
+                        onTap: () => setSheetState(() => onSelect(lang)),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: selected ? LisanTheme.well : LisanTheme.paper,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: selected
+                                  ? LisanTheme.orange
+                                  : const Color(0xFFB5AE9F),
+                              width: selected ? 1.5 : 1,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: lang.tone,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                '${lang.name} (${lang.native})',
+                                style: TextStyle(
+                                  color: selected
+                                      ? const Color(0xFFE5E8D9)
+                                      : LisanTheme.ink,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              );
+            }
+
+            return Container(
+              padding: const EdgeInsets.fromLTRB(20, 18, 20, 26),
+              decoration: const BoxDecoration(
+                color: LisanTheme.paperLight,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+                border: Border(
+                  top: BorderSide(color: Color(0xFF8F887B), width: 2),
+                  left: BorderSide(color: Color(0xFF8F887B), width: 2),
+                  right: BorderSide(color: Color(0xFF8F887B), width: 2),
+                ),
+              ),
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'SPOKEN → OUTPUT',
+                          style: TextStyle(
+                            color: LisanTheme.ink,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.1,
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 18, color: LisanTheme.ink),
+                          onPressed: () => Navigator.of(sheetCtx).pop(false),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    buildChipRow(
+                      label: 'SPOKEN LANGUAGE (INPUT)',
+                      current: pickedSource,
+                      onSelect: (lang) {
+                        pickedSource = lang;
+                        if (pickedTarget.code == lang.code) {
+                          pickedTarget = kLanguages.firstWhere(
+                            (l) => l.code != lang.code,
+                            orElse: () => kLanguages[0],
+                          );
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 16),
+                    buildChipRow(
+                      label: 'OUTPUT LANGUAGE (TRANSLATION)',
+                      current: pickedTarget,
+                      onSelect: (lang) {
+                        pickedTarget = lang;
+                        if (pickedSource.code == lang.code) {
+                          pickedSource = kLanguages.firstWhere(
+                            (l) => l.code != lang.code,
+                            orElse: () => kLanguages[0],
+                          );
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 20),
+                    ElevatedButton(
+                      key: const ValueKey('confirm_language_pair_button'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: LisanTheme.well,
+                        foregroundColor: const Color(0xFFE5E8D9),
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      onPressed: () => Navigator.of(sheetCtx).pop(true),
+                      child: Text(
+                        'Use ${pickedSource.name} → ${pickedTarget.name}',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    if (confirmed == true && mounted) {
+      setState(() {
+        _language = pickedSource;
+        _targetLanguage = pickedTarget;
+        _explicitLanguagePair = true;
+      });
+    }
   }
 
   // -------------------------------------------------------------------------

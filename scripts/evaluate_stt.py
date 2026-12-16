@@ -74,22 +74,38 @@ TEST_CASES = [
 ]
 
 
-def calculate_wer_cer(reference: str, hypothesis: str):
-    """Compute Character Error Rate (CER) and Word Error Rate (WER)."""
+def _edit_distance(ref: list[str], hyp: list[str]) -> int:
+    """Standard Wagner-Fischer Levenshtein edit distance."""
+    m, n = len(ref), len(hyp)
+    prev = list(range(n + 1))
+    curr = [0] * (n + 1)
+    for i in range(1, m + 1):
+        curr[0] = i
+        ri = ref[i - 1]
+        for j in range(1, n + 1):
+            cost = 0 if ri == hyp[j - 1] else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev, curr = curr, prev
+    return prev[n]
+
+
+def calculate_wer_cer(reference: str, hypothesis: str) -> tuple[float, float]:
+    """Compute exact Word Error Rate (WER) and Character Error Rate (CER) in percent."""
+    ref_norm = " ".join(reference.lower().split())
+    hyp_norm = " ".join(hypothesis.lower().split())
     try:
         import jiwer
-        wer = jiwer.wer(reference, hypothesis)
-        cer = jiwer.cer(reference, hypothesis)
+        wer = jiwer.wer(ref_norm, hyp_norm)
+        cer = jiwer.cer(ref_norm, hyp_norm)
         return round(wer * 100, 1), round(cer * 100, 1)
     except Exception:
-        # Fallback simple word overlap
-        ref_words = set(reference.lower().split())
-        hyp_words = set(hypothesis.lower().split())
-        if not ref_words:
-            return 0.0, 0.0
-        overlap = len(ref_words.intersection(hyp_words))
-        wer_est = max(0.0, (len(ref_words) - overlap) / len(ref_words) * 100)
-        return round(wer_est, 1), round(wer_est, 1)
+        ref_words = ref_norm.split()
+        hyp_words = hyp_norm.split()
+        wer = (_edit_distance(ref_words, hyp_words) / len(ref_words)) if ref_words else 0.0
+        ref_chars = list(ref_norm)
+        hyp_chars = list(hyp_norm)
+        cer = (_edit_distance(ref_chars, hyp_chars) / len(ref_chars)) if ref_chars else 0.0
+        return round(wer * 100, 1), round(cer * 100, 1)
 
 
 def main():
@@ -103,12 +119,15 @@ def main():
     pipeline.load_all()
 
     results = []
+    errors = []
+    skipped = []
     print("\nRunning STT inference on test recordings...")
     print("-" * 80)
 
     for case in TEST_CASES:
         fpath = ROOT_DIR / case["file"]
         if not fpath.exists():
+            skipped.append(case["file"])
             continue
 
         lang = case["lang"]
@@ -117,9 +136,11 @@ def main():
 
         t0 = time.time()
         try:
-            hyp = pipeline.transcribe_audio(str(fpath), src_lang=lang)
+            hyp = pipeline._transcribe(str(fpath), lang)
         except Exception as e:
-            hyp = f"ERROR: {e}"
+            errors.append((desc, lang, str(e)))
+            print(f"[{lang.upper()}] {desc:<26} | ERROR: {e}\n")
+            continue
         latency = time.time() - t0
 
         wer, cer = calculate_wer_cer(ref, hyp)
@@ -134,26 +155,37 @@ def main():
             "cer": cer,
         })
 
-        print(f"[{lang.upper()}] {desc:<26} | Time: {latency:.2f}s | WER: {wer}%")
+        print(f"[{lang.upper()}] {desc:<26} | Time: {latency:.2f}s | WER: {wer}% | CER: {cer}%")
         print(f"  • Ref: {ref}")
         print(f"  • Hyp: {hyp}\n")
 
     print("=" * 80)
     print("                        SUMMARY SCORECARD")
     print("=" * 80)
-    print(f"{'Test Case':<26} | {'Lang':<4} | {'Latency':<8} | {'WER':<7} | {'Status'}")
+    if skipped:
+        print(f"Skipped missing clips ({len(skipped)}): {', '.join(skipped)}")
+    if errors:
+        print(f"Failed clips ({len(errors)}): {len(errors)}")
+    if not results:
+        print("No clips were evaluated successfully (add audio fixtures or check errors above).")
+        sys.exit(1)
+
+    print(f"{'Test Case':<26} | {'Lang':<4} | {'Latency':<8} | {'WER':<7} | {'CER':<7} | {'Status'}")
     print("-" * 80)
 
-    avg_lat = sum(r["latency"] for r in results) / max(1, len(results))
-    avg_wer = sum(r["wer"] for r in results) / max(1, len(results))
+    avg_lat = sum(r["latency"] for r in results) / len(results)
+    avg_wer = sum(r["wer"] for r in results) / len(results)
+    avg_cer = sum(r["cer"] for r in results) / len(results)
 
     for r in results:
         status = "✓ PASS" if r["wer"] <= 35.0 else ("⚠️ ACCEPTABLE" if r["wer"] <= 60.0 else "✗ HIGH WER")
-        print(f"{r['desc']:<26} | {r['lang']:<4} | {r['latency']:>6.2f}s | {r['wer']:>5.1f}% | {status}")
+        print(f"{r['desc']:<26} | {r['lang']:<4} | {r['latency']:>6.2f}s | {r['wer']:>5.1f}% | {r['cer']:>5.1f}% | {status}")
 
     print("-" * 80)
+    print(f"Evaluated Clips : {len(results)} (Errors: {len(errors)}, Missing: {len(skipped)})")
     print(f"Average Latency : {avg_lat:.2f}s")
     print(f"Average WER     : {avg_wer:.1f}%")
+    print(f"Average CER     : {avg_cer:.1f}%")
     print("=" * 80)
 
 

@@ -67,6 +67,7 @@ flutter:
 
   assets:
     - assets/models/ethio_stt/
+    - assets/models/ethio_stt/lexicons/
     - assets/models/nllb/
     - assets/icon/
     - assets/images/

@@ -74,8 +74,13 @@ def evaluate_pair(
     src_sentences: list[str],
     ref_sentences: list[str],
     limit: int | None = None,
+    translator=None,
 ) -> dict:
-    """Evaluate translation on a single language pair."""
+    """Evaluate translation on a single language pair.
+
+    When [translator] is provided (pure neural mode), bypasses SQLite Translation Memory
+    so chrF++ and BLEU reflect real model generalization rather than DB lookups.
+    """
     n = min(len(src_sentences), len(ref_sentences))
     if limit is not None and limit > 0:
         n = min(n, limit)
@@ -84,7 +89,8 @@ def evaluate_pair(
     references: list[str] = []
     latencies: list[float] = []
 
-    print(f"\nEvaluating {src_lang.upper()} -> {tgt_lang.upper()} ({n} sentences)...")
+    mode_label = "pure-neural (no TM)" if translator is not None else "server-api (TM-enabled)"
+    print(f"\nEvaluating {src_lang.upper()} -> {tgt_lang.upper()} ({n} sentences, {mode_label})...")
 
     for i in range(n):
         src = src_sentences[i]
@@ -93,7 +99,12 @@ def evaluate_pair(
             continue
 
         try:
-            hyp, dt = query_api(src, src_lang, tgt_lang)
+            if translator is not None:
+                t0 = time.perf_counter()
+                hyp = translator.translate(src, src_lang, tgt_lang)
+                dt = time.perf_counter() - t0
+            else:
+                hyp, dt = query_api(src, src_lang, tgt_lang)
             hypotheses.append(hyp)
             references.append(ref)
             latencies.append(dt)
@@ -135,8 +146,14 @@ def main():
     parser.add_argument(
         "--pairs",
         type=str,
-        default="amh-orm,amh-tir,amh-som,amh-eng,orm-amh,tir-amh,som-amh",
-        help="Comma-separated list of src-tgt pairs",
+        default="amh-orm,amh-tir,amh-som,orm-amh,tir-amh,som-amh",
+        help="Comma-separated list of src-tgt pairs (defaults to Ethiopian-to-Ethiopian pairs)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("neural", "api"),
+        default="neural",
+        help="'neural' bypasses SQLite TM for real NMT evaluation; 'api' queries the running server",
     )
     parser.add_argument(
         "--output",
@@ -147,8 +164,18 @@ def main():
     args = parser.parse_args()
 
     print("=" * 70)
-    print("Ethiopian & Horn of Africa MT Benchmark Suite (HornMT Gold Standard)")
+    print(f"Ethiopian & Horn of Africa MT Benchmark Suite ({args.mode.upper()} mode)")
     print("=" * 70)
+
+    translator = None
+    if args.mode == "neural":
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from ai_pipeline.pipeline import NLLB200Translator
+        translator = NLLB200Translator()
+        translator.load()
+    else:
+        print("WARNING: --mode api hits translation_memory.db, which contains HornMT pairs.")
 
     # 1. Ensure HornMT data is downloaded
     horn_data = ensure_hornmt()
@@ -172,6 +199,7 @@ def main():
             horn_data[src_l],
             horn_data[tgt_l],
             limit=args.limit,
+            translator=translator,
         )
         results.append(res)
 
